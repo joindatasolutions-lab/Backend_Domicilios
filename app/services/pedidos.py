@@ -267,6 +267,15 @@ def listar_pedidos_asignados(
 ) -> list[dict]:
     query = text(
         r"""
+        with auditoria_entrega as materialized (
+            select entrega_id,
+                min(created_at) filter (where estado_nuevo = 'asignado') as asignado_en,
+                min(created_at) filter (where estado_nuevo = 'entregado') as entregado_en
+            from domicilio_auditoria
+            where empresa_id = :empresa_id
+                and estado_nuevo in ('asignado', 'entregado')
+            group by entrega_id
+        )
         select
             p.numero_pedido,
             e.destinatario,
@@ -340,20 +349,8 @@ def listar_pedidos_asignados(
         left join producto_sucursal ps
             on ps.producto_id = pd.producto_id
             and ps.sucursal_id = pd.sucursal_id
-        left join lateral (
-            select min(created_at) as asignado_en
-            from domicilio_auditoria
-            where empresa_id = e.empresa_id
-                and entrega_id = e.id_entrega
-                and estado_nuevo = 'asignado'
-        ) da on true
-        left join lateral (
-            select min(created_at) as entregado_en
-            from domicilio_auditoria
-            where empresa_id = e.empresa_id
-                and entrega_id = e.id_entrega
-                and estado_nuevo = 'entregado'
-        ) de on true
+        left join auditoria_entrega da on da.entrega_id = e.id_entrega
+        left join auditoria_entrega de on de.entrega_id = e.id_entrega
         where e.empresa_id = :empresa_id
             and e.domiciliarioid = :domiciliario_id
             and (cast(:sucursal_id as bigint) is null or p.sucursal_id = cast(:sucursal_id as bigint))
@@ -414,7 +411,6 @@ def listar_pedidos_asignados(
         },
     )
     return [dict(row) for row in result.mappings().all()]
-
 
 def listar_historial_pedidos(
     db: Session,
@@ -931,6 +927,15 @@ def resolver_novedad_pedido(
             "message": "La novedad ya fue resuelta o cancelada",
         }
 
+    if nuevo_estado_pedido == "pendiente" and (
+        novedad["domiciliarioid"] != domiciliario.id_empleado
+        or novedad["estado_actual"] not in ("asignado", "en_ruta", "no_entregado")
+    ):
+        return {
+            "status": "invalid_transition",
+            "message": "El pedido no puede devolverse: estado final o domiciliario diferente",
+        }
+
     id_novedad_resuelta = novedad["id_novedad"]
     estado_final = nuevo_estado_pedido or novedad["estado_actual"]
     update_entrega_sql = "updatedat = timezone('America/Bogota', now())"
@@ -971,7 +976,6 @@ def resolver_novedad_pedido(
                 "domiciliarioid = null, "
                 "fechaasignacion = null, "
                 "fechasalida = null, "
-                "fechaentrega = null, "
                 "motivonoentregado = null, "
                 "evidenciafotourl = null, "
                 "firmanombre = null, "
@@ -1275,6 +1279,12 @@ def devolver_pedido_asignado(
     domiciliario: CurrentDomiciliario,
     sucursal_id: int | None = None,
 ) -> dict:
+    if (
+        domiciliario.sucursal_id is not None
+        and sucursal_id is not None
+        and sucursal_id != domiciliario.sucursal_id
+    ):
+        return {"status": "not_found", "message": "La sucursal no corresponde al domiciliario"}
     sucursal_filtro = sucursal_id or domiciliario.sucursal_id
     pendiente = db.execute(
         text("select id_estado_entrega from estado_entrega where codigo = 'pendiente' limit 1")
@@ -1301,7 +1311,7 @@ def devolver_pedido_asignado(
             where p.empresa_id = :empresa_id
                 and p.numero_pedido = :numero_pedido
                 and e.domiciliarioid = :domiciliario_id
-                and ee.codigo = 'asignado'
+                and ee.codigo in ('asignado', 'en_ruta')
                 and (cast(:sucursal_id as bigint) is null or p.sucursal_id = cast(:sucursal_id as bigint))
             for update of e
             """
@@ -1327,6 +1337,20 @@ def devolver_pedido_asignado(
         }
 
     pedido = candidatos[0]
+    abierta = db.execute(
+        text("""
+            select 1 from domicilio_novedad
+            where empresa_id = :empresa_id and entrega_id = :entrega_id
+                and estado = 'abierta'
+            limit 1
+        """),
+        {"empresa_id": domiciliario.empresa_id, "entrega_id": pedido["id_entrega"]},
+    ).scalar_one_or_none()
+    if abierta is not None:
+        return {
+            "status": "not_found",
+            "message": "Resuelva la novedad abierta con nuevo_estado_pedido pendiente para liberar el pedido",
+        }
     db.execute(
         text(
             """
@@ -1335,6 +1359,7 @@ def devolver_pedido_asignado(
                 domiciliarioid = null,
                 estadoentregaid = :estado_pendiente_id,
                 fechaasignacion = null,
+                fechasalida = null,
                 updatedat = timezone('America/Bogota', now())
             where id_entrega = :id_entrega
                 and domiciliarioid = :domiciliario_id
